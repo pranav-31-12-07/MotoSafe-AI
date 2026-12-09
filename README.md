@@ -82,6 +82,18 @@ Trained strictly on **`datasets/train/`** (`94` images: `49` `helmet`, `31` `no_
 
 ---
 
+## Real-World Hardware Requirements
+
+For deploying MotoSafe AI physically on a two-wheeler, the following hardware components are required:
+
+1. **Camera** — To capture live rider images at ignition and periodic mid-ride checks.
+2. **ESP32 Microcontroller** — To deploy/run the quantized edge classification model (or interface with the edge vision unit) and control hardware logic.
+3. **Speed Limiter** — To progressively limit/cap vehicle speed (`20–30 km/h` safe buffer) when mid-ride non-compliance is detected.
+4. **Wires** — For hardware connections between the camera, microcontroller, speed limiter, buzzer, and vehicle ignition circuit.
+5. **Buzzer** — For audible alert sounds during ignition lock or speed-buffering warnings.
+
+---
+
 ## Quick Start
 
 ```bash
