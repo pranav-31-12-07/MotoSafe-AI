@@ -1,5 +1,7 @@
+import argparse
 from pathlib import Path
 import shutil
+import time
 from typing import Dict, List, Optional, Tuple
 
 from PIL import Image
@@ -24,13 +26,13 @@ LINEAR_TRANSFORM = T.Compose(
 
 
 def resolve_dataset_dir(base_dir: Path = BASE_DIR) -> Path:
-    """Resolve local dataset directory ('dataset' or 'datasets') containing train/ and val/."""
+    """Resolve local dataset directory ('dataset' or 'datasets') containing train/."""
     for name in ("dataset", "datasets"):
         candidate = base_dir / name
-        if (candidate / "train").is_dir() and (candidate / "val").is_dir():
+        if (candidate / "train").is_dir():
             return candidate
     raise FileNotFoundError(
-        f"Could not find 'dataset/' or 'datasets/' with train/ and val/ in {base_dir}"
+        f"Could not find 'dataset/' or 'datasets/' with train/ in {base_dir}"
     )
 
 
@@ -105,12 +107,152 @@ def verify_linear_accuracy(weights_path: Path, val_dir: Path) -> Dict[str, float
     return per_class_acc
 
 
+AUGMENT_MODES = ("basic", "mild_geom", "mild_geom+headcrop")
+
+
+def _upper_head_crop(img: Image.Image) -> Image.Image:
+    """Crop upper head/torso region to match VisionTracker runtime framing variance."""
+    w, h = img.size
+    return img.crop((int(w * 0.12), 0, int(w * 0.88), int(h * 0.78)))
+
+
+def _build_train_views(
+    img: Image.Image,
+    augment_mode: str,
+    aug_color: T.Compose,
+    aug_geom: T.Compose,
+) -> List[torch.Tensor]:
+    """Build deterministic/augmented tensor views for a single training image."""
+    if augment_mode not in AUGMENT_MODES:
+        raise ValueError(f"Unsupported augment_mode '{augment_mode}'. Choose from {AUGMENT_MODES}.")
+
+    flipped = img.transpose(Image.FLIP_LEFT_RIGHT)
+    views = [
+        LINEAR_TRANSFORM(img),
+        LINEAR_TRANSFORM(flipped),
+        aug_color(img),
+        aug_color(flipped),
+    ]
+    if augment_mode in ("mild_geom", "mild_geom+headcrop"):
+        views.extend([aug_geom(img), aug_geom(flipped)])
+    if augment_mode == "mild_geom+headcrop":
+        hc = _upper_head_crop(img)
+        views.extend(
+            [
+                LINEAR_TRANSFORM(hc),
+                LINEAR_TRANSFORM(hc.transpose(Image.FLIP_LEFT_RIGHT)),
+            ]
+        )
+    return views
+
+
+def evaluate_linear_metrics(weights_path: Path, val_dir: Path) -> Dict[str, object]:
+    """Compute detailed per-class metrics, Macro F1, confusion matrix, and errors on val/."""
+    backbone, head, classes = load_linear_classifier(weights_path)
+    n_cls = len(classes)
+    cm = [[0 for _ in range(n_cls)] for _ in range(n_cls)]
+    misclassified: List[Dict[str, object]] = []
+
+    for ci, cls_name in enumerate(classes):
+        class_dir = val_dir / cls_name
+        if not class_dir.is_dir():
+            continue
+        images = [
+            p for p in sorted(class_dir.iterdir()) if p.is_file() and p.suffix.lower() in IMAGE_EXTS
+        ]
+        if not images:
+            continue
+        pil_imgs = [Image.open(p).convert("RGB") for p in images]
+        probs = predict_linear_probs(backbone, head, pil_imgs)
+        preds = probs.argmax(dim=1)
+        for p, pred_t, prob_row in zip(images, preds, probs):
+            pi = int(pred_t.item())
+            cm[ci][pi] += 1
+            if pi != ci:
+                misclassified.append(
+                    {
+                        "file": f"{cls_name}/{p.name}",
+                        "true": cls_name,
+                        "pred": classes[pi],
+                        "conf": float(prob_row[pi].item()),
+                    }
+                )
+
+    per_class: Dict[str, Dict[str, float]] = {}
+    f1_sum = 0.0
+    total_correct = 0
+    total_images = 0
+    for ci, cls_name in enumerate(classes):
+        tp = cm[ci][ci]
+        fn = sum(cm[ci][j] for j in range(n_cls) if j != ci)
+        fp = sum(cm[i][ci] for i in range(n_cls) if i != ci)
+        support = tp + fn
+        prec = (tp / (tp + fp) * 100.0) if (tp + fp) else 0.0
+        rec = (tp / support * 100.0) if support else 0.0
+        f1 = (2.0 * prec * rec / (prec + rec)) if (prec + rec) else 0.0
+        per_class[cls_name] = {
+            "correct": tp,
+            "total": support,
+            "precision": prec,
+            "recall": rec,
+            "f1": f1,
+        }
+        f1_sum += f1
+        total_correct += tp
+        total_images += support
+
+    overall_acc = (total_correct / total_images * 100.0) if total_images else 0.0
+    macro_f1 = f1_sum / n_cls if n_cls else 0.0
+    return {
+        "overall_acc": overall_acc,
+        "correct": total_correct,
+        "total": total_images,
+        "macro_f1": macro_f1,
+        "per_class": per_class,
+        "confusion": cm,
+        "classes": classes,
+        "misclassified": misclassified,
+    }
+
+
+def _print_comparison(before: Dict[str, object], after: Dict[str, object]) -> None:
+    """Print side-by-side Before vs After validation summary."""
+    print("\n=== Before vs. After (Standalone val/) ===")
+    b_acc, a_acc = float(before["overall_acc"]), float(after["overall_acc"])
+    b_f1, a_f1 = float(before["macro_f1"]), float(after["macro_f1"])
+    print(
+        f"  {'OVERALL Acc':16s}: {before['correct']:2d}/{before['total']:2d} ({b_acc:6.2f}%) "
+        f"-> {after['correct']:2d}/{after['total']:2d} ({a_acc:6.2f}%)  [{a_acc - b_acc:+.2f} pp]"
+    )
+    print(
+        f"  {'Macro F1':16s}: {'':6s}{b_f1:6.2f}%  -> {'':6s}{a_f1:6.2f}%  [{a_f1 - b_f1:+.2f} pp]"
+    )
+    for cls_name in after["classes"]:
+        bc = before["per_class"][cls_name]
+        ac = after["per_class"][cls_name]
+        print(
+            f"  {cls_name + ' Rec':16s}: {bc['correct']:2d}/{bc['total']:2d} ({bc['recall']:6.2f}%) "
+            f"-> {ac['correct']:2d}/{ac['total']:2d} ({ac['recall']:6.2f}%)  "
+            f"[{ac['recall'] - bc['recall']:+.2f} pp | F1 {bc['f1']:.2f}%->{ac['f1']:.2f}%]"
+        )
+    print("==========================================\n")
+
+
 def ensure_linear_classifier(
     weights_path: Optional[Path] = None,
     data_dir: Optional[Path] = None,
     force: bool = False,
+    augment_mode: str = "mild_geom+headcrop",
+    class_weight_power: float = 0.50,
+    weight_decay: float = 0.10,
+    label_smoothing: float = 0.05,
+    dropout: float = 0.20,
+    epochs: int = 240,
+    lr: float = 0.05,
+    seed: int = 42,
+    compare_baseline: bool = False,
 ) -> Path:
-    """Train frozen EfficientNet-B0 feature extractor + balanced linear head if missing or forced."""
+    """Train frozen EfficientNet-B0 feature extractor + regularized linear head if missing or forced."""
     target = Path(weights_path) if weights_path else DEFAULT_LINEAR_WEIGHTS
     if target.is_file() and not force:
         return target
@@ -119,7 +261,16 @@ def ensure_linear_classifier(
     train_dir = dataset_root / "train"
     val_dir = dataset_root / "val"
 
-    print(f"[train_model] Extracting frozen EfficientNet-B0 features from '{train_dir}'...")
+    before_metrics = None
+    if compare_baseline and target.is_file() and val_dir.is_dir():
+        before_metrics = evaluate_linear_metrics(target, val_dir)
+
+    t0 = time.time()
+    print(
+        f"[train_model] Extracting frozen EfficientNet-B0 features from '{train_dir}' "
+        f"(augment={augment_mode}, cw_pow={class_weight_power}, wd={weight_decay}, "
+        f"ls={label_smoothing}, dropout={dropout})..."
+    )
     backbone = _build_effnet_backbone(pretrained=True)
 
     aug_color = T.Compose(
@@ -130,8 +281,17 @@ def ensure_linear_classifier(
             T.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
         ]
     )
+    aug_geom = T.Compose(
+        [
+            T.RandomResizedCrop(224, scale=(0.82, 1.0), ratio=(0.9, 1.1)),
+            T.RandomAffine(degrees=8, translate=(0.04, 0.04)),
+            T.ColorJitter(brightness=0.15, contrast=0.15, saturation=0.12),
+            T.ToTensor(),
+            T.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+        ]
+    )
 
-    torch.manual_seed(42)
+    torch.manual_seed(seed)
     feats, labels = [], []
     for ci, cls_name in enumerate(CLASSES):
         cls_dir = train_dir / cls_name
@@ -141,47 +301,65 @@ def ensure_linear_classifier(
             if not p.is_file() or p.suffix.lower() not in IMAGE_EXTS:
                 continue
             img = Image.open(p).convert("RGB")
-            flipped = img.transpose(Image.FLIP_LEFT_RIGHT)
-            batch = torch.stack(
-                [
-                    LINEAR_TRANSFORM(img),
-                    LINEAR_TRANSFORM(flipped),
-                    aug_color(img),
-                    aug_color(flipped),
-                ]
-            )
+            views = _build_train_views(img, augment_mode, aug_color, aug_geom)
+            batch = torch.stack(views)
             with torch.no_grad():
                 emb = nn.functional.normalize(backbone(batch), dim=1)
             feats.append(emb)
             labels.extend([ci] * len(batch))
 
+    if not feats:
+        raise RuntimeError(f"No training images found under '{train_dir}'")
+
     F_tr = torch.cat(feats, dim=0)
     y_tr = torch.tensor(labels, dtype=torch.long)
 
     counts = torch.bincount(y_tr, minlength=len(CLASSES)).float()
-    class_weights = counts.sum() / (len(CLASSES) * counts.clamp(min=1.0))
+    raw_weights = counts.sum() / (len(CLASSES) * counts.clamp(min=1.0))
+    class_weights = raw_weights.pow(class_weight_power)
+    class_weights = class_weights / class_weights.mean()
 
     head = nn.Linear(1280, len(CLASSES))
-    opt = torch.optim.AdamW(head.parameters(), lr=0.05, weight_decay=0.02)
-    loss_fn = nn.CrossEntropyLoss(weight=class_weights)
+    drop = nn.Dropout(dropout) if dropout > 0.0 else nn.Identity()
+    opt = torch.optim.AdamW(head.parameters(), lr=lr, weight_decay=weight_decay)
+    loss_fn = nn.CrossEntropyLoss(weight=class_weights, label_smoothing=label_smoothing)
 
-    for _ in range(320):
+    head.train()
+    for _ in range(epochs):
         opt.zero_grad()
-        loss = loss_fn(head(F_tr), y_tr)
+        loss = loss_fn(head(drop(F_tr)), y_tr)
         loss.backward()
         opt.step()
+    head.eval()
 
     torch.save(
         {
             "backbone_state": backbone.state_dict(),
             "head_state": head.state_dict(),
             "classes": CLASSES,
+            "train_config": {
+                "augment_mode": str(augment_mode),
+                "class_weight_power": float(class_weight_power),
+                "weight_decay": float(weight_decay),
+                "label_smoothing": float(label_smoothing),
+                "dropout": float(dropout),
+                "epochs": int(epochs),
+                "lr": float(lr),
+                "seed": int(seed),
+                "train_views": int(len(y_tr)),
+            },
         },
         str(target),
     )
-    print(f"[train_model] Saved self-contained linear classifier to: {target}")
+    print(
+        f"[train_model] Saved self-contained linear classifier to: {target} "
+        f"({len(y_tr)} views in {time.time() - t0:.1f}s)"
+    )
     if val_dir.is_dir():
         verify_linear_accuracy(target, val_dir)
+        if before_metrics is not None:
+            after_metrics = evaluate_linear_metrics(target, val_dir)
+            _print_comparison(before_metrics, after_metrics)
     return target
 
 
@@ -265,5 +443,33 @@ def ensure_trained_model(
     return target_weights
 
 
+def _parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Train frozen EfficientNet-B0 + regularized linear head on datasets/train/."
+    )
+    parser.add_argument("--augment-mode", choices=AUGMENT_MODES, default="mild_geom+headcrop")
+    parser.add_argument("--class-weight-power", type=float, default=0.50)
+    parser.add_argument("--weight-decay", type=float, default=0.10)
+    parser.add_argument("--label-smoothing", type=float, default=0.05)
+    parser.add_argument("--dropout", type=float, default=0.20)
+    parser.add_argument("--epochs", type=int, default=240)
+    parser.add_argument("--lr", type=float, default=0.05)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--compare", action="store_true", help="Compare existing weights vs newly trained weights on val/.")
+    return parser.parse_args()
+
+
 if __name__ == "__main__":
-    ensure_linear_classifier(force=True)
+    args = _parse_args()
+    ensure_linear_classifier(
+        force=True,
+        augment_mode=args.augment_mode,
+        class_weight_power=args.class_weight_power,
+        weight_decay=args.weight_decay,
+        label_smoothing=args.label_smoothing,
+        dropout=args.dropout,
+        epochs=args.epochs,
+        lr=args.lr,
+        seed=args.seed,
+        compare_baseline=args.compare,
+    )
